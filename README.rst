@@ -3,8 +3,8 @@ Django-probes |latest-version|
 
 |checks-status| |tests-status| |publish-status| |download-stats| |python-support| |license|
 
-Provides a Django management command to check whether the primary database
-is ready to accept connections.
+Provides a Django management command to check whether one or all configured
+databases are ready to accept connections.
 
 Run this command in a Kubernetes or OpenShift `Init Container`_ to make
 your Django application wait until the database is available (e.g. to run
@@ -100,6 +100,23 @@ data, etc. with roughly the same Kubernetes setup as above.
     # ...
     call_command('wait_for_database')
 
+Multiple Databases
+------------------
+
+By default, the command waits for the ``default`` database. Use
+``--database=reports`` to wait for a specific alias, or check all configured
+databases in parallel before running a command:
+
+.. code:: shell
+
+    python manage.py wait_for_database --all-databases -c migrate
+
+With ``--all-databases``, every database must pass each check throughout the
+same ``--stable`` interval. A failed check restarts that interval for the
+whole group. The timeout is shared, and each follow-up command runs once.
+An empty ``default`` entry is skipped. For programmatic use, pass
+``all_databases=True`` to ``call_command``.
+
 Command Line Options
 --------------------
 
@@ -112,6 +129,8 @@ if needed:
     ``wait_for_database -c 'migrate' -c 'runserver --skip-checks'``
 :--database:
     which database of ``settings.DATABASES`` to wait for, default: ``default``
+:--all-databases:
+    check all configured databases in parallel. Cannot be used with ``--database``.
 :--stable, -s:
     how long to observe whether connection is stable (seconds), default: ``5``
 :--timeout, -t:

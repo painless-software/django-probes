@@ -4,12 +4,44 @@ Django management command ``wait_for_database``
 
 import shlex
 import sys
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 from time import sleep, time
 
 from django.core.management import call_command
 from django.core.management.base import BaseCommand, CommandError
 from django.db import DEFAULT_DB_ALIAS, connections
 from django.db.utils import OperationalError
+
+
+def _check_connection(connection):
+    connection.ensure_connection()
+    if not connection.is_usable():
+        raise OperationalError("Database connection not usable")
+
+
+def _check_alias(alias):
+    # Django connections are thread-local. Open and close them in the worker.
+    try:
+        with closing(connections[alias]) as connection:
+            _check_connection(connection)
+    except OperationalError as err:
+        message = f"{alias}: {err}"
+        raise OperationalError(message) from err
+
+
+def _check_all_databases():
+    # An unused "default" database may be an empty entry in DATABASES.
+    aliases = [
+        alias
+        for alias, config in connections.settings.items()
+        if config["ENGINE"] != "django.db.backends.dummy"
+    ]
+    if not aliases:
+        raise CommandError("No databases configured.")
+
+    with ThreadPoolExecutor() as pool:
+        list(pool.map(_check_alias, aliases))
 
 
 def wait_for_database(**opts):
@@ -20,19 +52,20 @@ def wait_for_database(**opts):
     alive_check_delay = opts["wait_when_alive"]
     stable_for_seconds = opts["stable"]
     timeout_seconds = opts["timeout"]
-    db_alias = opts["database"]
+    all_databases = opts.get("all_databases", False)
+    db_alias = opts.get("database") or DEFAULT_DB_ALIAS
 
     conn_alive_start = None
-    connection = connections[db_alias]
     start = time()
 
     while True:
         # loop until we have a database connection or we run into a timeout
         while True:
             try:
-                connection.ensure_connection()
-                if not connection.is_usable():
-                    raise OperationalError("Database connection not usable")
+                if all_databases:
+                    _check_all_databases()
+                else:
+                    _check_connection(connections[db_alias])
                 if not conn_alive_start:
                     conn_alive_start = time()
                 break
@@ -41,9 +74,10 @@ def wait_for_database(**opts):
 
                 elapsed_time = int(time() - start)
                 if elapsed_time >= timeout_seconds:
-                    raise TimeoutError(
-                        "Could not establish database connection.",
-                    ) from err
+                    message = "Could not establish database connection."
+                    if all_databases:
+                        message += f" {err}"
+                    raise TimeoutError(message) from err
 
                 err_message = str(err).strip()
                 print(
@@ -113,14 +147,19 @@ class Command(BaseCommand):
             action="store",
             help="delay between checks when database is up (seconds), default: 1",
         )
-        parser.add_argument(
+        databases = parser.add_mutually_exclusive_group()
+        databases.add_argument(
             "--database",
-            default=DEFAULT_DB_ALIAS,
             action="store",
             dest="database",
             help="which database of `settings.DATABASES` "
             'to wait for. Defaults to the "default" '
             "database.",
+        )
+        databases.add_argument(
+            "--all-databases",
+            action="store_true",
+            help="wait for all configured databases in parallel.",
         )
         parser.add_argument(
             "--command",
@@ -139,6 +178,9 @@ class Command(BaseCommand):
         Wait for a database connection to come up. Exit with error
         status when a timeout threshold is surpassed.
         """
+        # call_command can pass keyword options without argparse validation.
+        if options["all_databases"] and options["database"] is not None:
+            raise CommandError("Cannot combine --all-databases with --database.")
         commands = options.pop("command", [])
         try:
             wait_for_database(**options)
